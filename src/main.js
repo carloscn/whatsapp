@@ -6,12 +6,14 @@ const {
   Menu,
   ClipboardItem,
   clipboard,
+  nativeTheme,
   Tray,
   nativeImage,
   screen,
   session,
   shell,
 } = require('electron');
+const { execFile, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -470,7 +472,50 @@ function quitApp() {
   app.quit();
 }
 
+// The app runs under X11 (see the ozone switch above). There Chromium only
+// reads the portal's color-scheme, which stays 'default' when the desktop is
+// made dark through a *-dark GTK theme, so the page never sees dark mode.
+// Read both GNOME settings ourselves and keep nativeTheme in sync.
+function readGnomeSetting(key) {
+  return new Promise((resolve) => {
+    execFile('gsettings', ['get', 'org.gnome.desktop.interface', key], (error, stdout) => {
+      resolve(error ? null : stdout.trim().replace(/^'|'$/g, ''));
+    });
+  });
+}
+
+async function applySystemTheme() {
+  const [scheme, gtkTheme] = await Promise.all([
+    readGnomeSetting('color-scheme'),
+    readGnomeSetting('gtk-theme'),
+  ]);
+  let source = 'system';
+  if (scheme === 'prefer-dark') source = 'dark';
+  else if (scheme === 'prefer-light') source = 'light';
+  else if (gtkTheme) source = /[-_]dark$/i.test(gtkTheme) ? 'dark' : 'light';
+  if (nativeTheme.themeSource !== source) nativeTheme.themeSource = source;
+}
+
+function watchSystemTheme() {
+  if (process.platform !== 'linux') return;
+  applySystemTheme();
+  let monitor;
+  try {
+    monitor = spawn('gsettings', ['monitor', 'org.gnome.desktop.interface'], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    return;
+  }
+  monitor.on('error', () => {});
+  monitor.stdout.on('data', (chunk) => {
+    if (/^(color-scheme|gtk-theme):/m.test(chunk.toString())) applySystemTheme();
+  });
+  app.on('will-quit', () => monitor.kill());
+}
+
 async function start() {
+  watchSystemTheme();
   await prepareSession();
   const win = createWindow();
   createTray();
